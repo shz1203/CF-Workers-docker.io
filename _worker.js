@@ -7,6 +7,82 @@ const auth_url = 'https://auth.docker.io';
 
 let 屏蔽爬虫UA = ['netcraft'];
 
+// Token缓存机制
+let tokenCache = {
+    token: null,
+    expiry: 0,
+    scope: ''
+};
+
+// 多个Docker账户轮询（可选）
+const DOCKER_ACCOUNTS = [];
+let currentAccountIndex = 0;
+
+function getNextAccount() {
+    if (DOCKER_ACCOUNTS.length > 0) {
+        currentAccountIndex = (currentAccountIndex + 1) % DOCKER_ACCOUNTS.length;
+        return DOCKER_ACCOUNTS[currentAccountIndex];
+    }
+    return null;
+}
+
+// 请求限流器
+class RateLimiter {
+    constructor(maxRequests = 5, interval = 1000) {
+        this.queue = [];
+        this.maxRequests = maxRequests;
+        this.interval = interval;
+        this.currentRequests = 0;
+        this.startTime = Date.now();
+    }
+    
+    async wait() {
+        // 检查是否过了间隔时间，如果是则重置计数
+        const now = Date.now();
+        if (now - this.startTime > this.interval) {
+            this.currentRequests = 0;
+            this.startTime = now;
+        }
+        
+        if (this.currentRequests < this.maxRequests) {
+            this.currentRequests++;
+            return Promise.resolve();
+        }
+        
+        // 如果达到最大请求数，等待直到 we can make another request
+        return new Promise(resolve => {
+            this.queue.push(resolve);
+            
+            if (this.queue.length === 1) {
+                // Schedule the next batch of requests after the interval
+                setTimeout(() => this.processQueue(), this.interval);
+            }
+        });
+    }
+    
+    processQueue() {
+        // Reset the counter for the next interval
+        this.currentRequests = 0;
+        this.startTime = Date.now();
+        
+        const resolves = this.queue.splice(0, this.maxRequests);
+        this.currentRequests = resolves.length;
+        
+        resolves.forEach(resolve => resolve());
+        
+        if (this.queue.length > 0) {
+            setTimeout(() => this.processQueue(), this.interval);
+        }
+    }
+    
+    release() {
+        this.currentRequests--;
+    }
+}
+
+// Initialize rate limiter (3 requests per 2 seconds)
+const rateLimiter = new RateLimiter(3, 2000);
+
 // 根据主机名选择对应的上游地址
 function routeByHosts(host) {
 	// 定义路由表
@@ -496,6 +572,10 @@ export default {
 
 		// 处理token请求
 		if (url.pathname.includes('/token')) {
+			// 检查是否有认证信息，如果有则添加到请求中
+			const dockerUsername = typeof env !== 'undefined' && env.DOCKER_USERNAME ? env.DOCKER_USERNAME : null;
+			const dockerPassword = typeof env !== 'undefined' && env.DOCKER_PASSWORD ? env.DOCKER_PASSWORD : null;
+			
 			let token_parameter = {
 				headers: {
 					'Host': 'auth.docker.io',
@@ -507,6 +587,13 @@ export default {
 					'Cache-Control': 'max-age=0'
 				}
 			};
+			
+			// 如果有认证凭据，添加到请求头
+			if (dockerUsername && dockerPassword) {
+				const credentials = btoa(`${dockerUsername}:${dockerPassword}`);
+				token_parameter.headers['Authorization'] = `Basic ${credentials}`;
+			}
+			
 			let token_url = auth_url + url.pathname + url.search;
 			return fetch(new Request(token_url, request), token_parameter);
 		}
@@ -528,63 +615,107 @@ export default {
 				|| url.pathname.endsWith('/tags/list')
 			)
 		) {
-			// 提取镜像名
-			let repo = '';
-			const v2Match = url.pathname.match(/^\/v2\/(.+?)(?:\/(manifests|blobs|tags)\/)/);
-			if (v2Match) {
-				repo = v2Match[1];
-			}
-			if (repo) {
-				const tokenUrl = `${auth_url}/token?service=registry.docker.io&scope=repository:${repo}:pull`;
-				const tokenRes = await fetch(tokenUrl, {
-					headers: {
-						'User-Agent': getReqHeader("User-Agent"),
-						'Accept': getReqHeader("Accept"),
-						'Accept-Language': getReqHeader("Accept-Language"),
-						'Accept-Encoding': getReqHeader("Accept-Encoding"),
-						'Connection': 'keep-alive',
-						'Cache-Control': 'max-age=0'
+			// 应用速率限制
+			await rateLimiter.wait();
+			try {
+				// 提取镜像名
+				let repo = '';
+				const v2Match = url.pathname.match(/^\/v2\/(.+?)(?:\/(manifests|blobs|tags)\/)/);
+				if (v2Match) {
+					repo = v2Match[1];
+				}
+				if (repo) {
+					try {
+						// 使用改进的认证token获取方法
+						const token = await getDockerToken(`repository:${repo}:pull`, getReqHeader("User-Agent"));
+						
+						let parameter = {
+							headers: {
+								'Host': hub_host,
+								'User-Agent': getReqHeader("User-Agent"),
+								'Accept': getReqHeader("Accept"),
+								'Accept-Language': getReqHeader("Accept-Language"),
+								'Accept-Encoding': getReqHeader("Accept-Encoding"),
+								'Connection': 'keep-alive',
+								'Cache-Control': 'max-age=0',
+								'Authorization': `Bearer ${token}`
+							},
+							cacheTtl: 3600
+						};
+						if (request.headers.has("X-Amz-Content-Sha256")) {
+							parameter.headers['X-Amz-Content-Sha256'] = getReqHeader("X-Amz-Content-Sha256");
+						}
+						let original_response = await fetch(new Request(url, request), parameter);
+						let original_response_clone = original_response.clone();
+						let original_text = original_response_clone.body;
+						let response_headers = original_response.headers;
+						let new_response_headers = new Headers(response_headers);
+						let status = original_response.status;
+						if (new_response_headers.get("Www-Authenticate")) {
+							let auth = new_response_headers.get("Www-Authenticate");
+							let re = new RegExp(auth_url, 'g');
+							new_response_headers.set("Www-Authenticate", response_headers.get("Www-Authenticate").replace(re, workers_url));
+						}
+						if (new_response_headers.get("Location")) {
+							const location = new_response_headers.get("Location");
+							console.info(`Found redirection location, redirecting to ${location}`);
+							return httpHandler(request, location, hub_host);
+						}
+						let response = new Response(original_text, {
+							status,
+							headers: new_response_headers
+						});
+						return response;
+					} catch (error) {
+						console.error('Error with authenticated request, falling back to anonymous:', error);
+						// 如果认证请求失败，回退到原来的逻辑
+						let parameter = {
+							headers: {
+								'Host': hub_host,
+								'User-Agent': getReqHeader("User-Agent"),
+								'Accept': getReqHeader("Accept"),
+								'Accept-Language': getReqHeader("Accept-Language"),
+								'Accept-Encoding': getReqHeader("Accept-Encoding"),
+								'Connection': 'keep-alive',
+								'Cache-Control': 'max-age=0'
+							},
+							cacheTtl: 3600
+						};
+
+						if (request.headers.has("Authorization")) {
+							parameter.headers.Authorization = getReqHeader("Authorization");
+						}
+
+						if (request.headers.has("X-Amz-Content-Sha256")) {
+							parameter.headers['X-Amz-Content-Sha256'] = getReqHeader("X-Amz-Content-Sha256");
+						}
+						
+						let original_response = await fetch(new Request(url, request), parameter);
+						let original_response_clone = original_response.clone();
+						let original_text = original_response_clone.body;
+						let response_headers = original_response.headers;
+						let new_response_headers = new Headers(response_headers);
+						let status = original_response.status;
+
+						if (new_response_headers.get("Www-Authenticate")) {
+							let auth = new_response_headers.get("Www-Authenticate");
+							let re = new RegExp(auth_url, 'g');
+							new_response_headers.set("Www-Authenticate", response_headers.get("Www-Authenticate").replace(re, workers_url));
+						}
+						if (new_response_headers.get("Location")) {
+							const location = new_response_headers.get("Location");
+							console.info(`Found redirection location, redirecting to ${location}`);
+							return httpHandler(request, location, hub_host);
+						}
+						let response = new Response(original_text, {
+							status,
+							headers: new_response_headers
+						});
+						return response;
 					}
-				});
-				const tokenData = await tokenRes.json();
-				const token = tokenData.token;
-				let parameter = {
-					headers: {
-						'Host': hub_host,
-						'User-Agent': getReqHeader("User-Agent"),
-						'Accept': getReqHeader("Accept"),
-						'Accept-Language': getReqHeader("Accept-Language"),
-						'Accept-Encoding': getReqHeader("Accept-Encoding"),
-						'Connection': 'keep-alive',
-						'Cache-Control': 'max-age=0',
-						'Authorization': `Bearer ${token}`
-					},
-					cacheTtl: 3600
-				};
-				if (request.headers.has("X-Amz-Content-Sha256")) {
-					parameter.headers['X-Amz-Content-Sha256'] = getReqHeader("X-Amz-Content-Sha256");
 				}
-				let original_response = await fetch(new Request(url, request), parameter);
-				let original_response_clone = original_response.clone();
-				let original_text = original_response_clone.body;
-				let response_headers = original_response.headers;
-				let new_response_headers = new Headers(response_headers);
-				let status = original_response.status;
-				if (new_response_headers.get("Www-Authenticate")) {
-					let auth = new_response_headers.get("Www-Authenticate");
-					let re = new RegExp(auth_url, 'g');
-					new_response_headers.set("Www-Authenticate", response_headers.get("Www-Authenticate").replace(re, workers_url));
-				}
-				if (new_response_headers.get("Location")) {
-					const location = new_response_headers.get("Location");
-					console.info(`Found redirection location, redirecting to ${location}`);
-					return httpHandler(request, location, hub_host);
-				}
-				let response = new Response(original_text, {
-					status,
-					headers: new_response_headers
-				});
-				return response;
+			} finally {
+				rateLimiter.release();
 			}
 		}
 
@@ -642,6 +773,151 @@ export default {
 		return response;
 	}
 };
+
+/**
+ * 获取带认证的Docker Token
+ * @param {string} scope 访问范围
+ * @param {string} userAgent 用户代理
+ */
+async function getDockerToken(scope, userAgent) {
+    const now = Date.now();
+    
+    // 如果token有效且未过期，直接使用
+    if (tokenCache.token && tokenCache.expiry > now && tokenCache.scope === scope) {
+        return tokenCache.token;
+    }
+
+    // 尝试从环境变量获取认证信息
+    const dockerUsername = typeof env !== 'undefined' && env.DOCKER_USERNAME ? env.DOCKER_USERNAME : null;
+    const dockerPassword = typeof env !== 'undefined' && env.DOCKER_PASSWORD ? env.DOCKER_PASSWORD : null;
+    
+    let credentials = null;
+    if (dockerUsername && dockerPassword) {
+        credentials = btoa(`${dockerUsername}:${dockerPassword}`);
+    } else {
+        // 如果没有配置认证信息，尝试使用轮询账户
+        const account = getNextAccount();
+        if (account) {
+            credentials = btoa(`${account.username}:${account.password}`);
+        }
+    }
+
+    const tokenUrl = `${auth_url}/token?service=registry.docker.io&scope=${scope}`;
+    
+    const tokenOptions = {
+        headers: {
+            'User-Agent': userAgent,
+            'Accept': '*/*',
+            'Accept-Language': 'en-US,en;q=0.9',
+            'Accept-Encoding': 'gzip, deflate, br',
+            'Connection': 'keep-alive',
+            'Cache-Control': 'max-age=0'
+        }
+    };
+
+    // 如果有认证凭据，添加到请求头
+    if (credentials) {
+        tokenOptions.headers['Authorization'] = `Basic ${credentials}`;
+    }
+
+    try {
+            const tokenRes = await fetch(tokenUrl, tokenOptions);
+            
+            if (!tokenRes.ok) {
+                console.warn(`Token request failed: ${tokenRes.status} ${tokenRes.statusText}`);
+                
+                // 如果是速率限制错误，增加延迟后重试
+                if (tokenRes.status === 429) {
+                    console.log(`Rate limit hit, waiting before retry...`);
+                    await new Promise(resolve => setTimeout(resolve, 2000)); // 等待2秒后重试
+                }
+                
+                // 如果认证失败，回退到匿名请求
+                const anonymousTokenRes = await fetch(tokenUrl, {
+                    headers: {
+                        'User-Agent': userAgent,
+                        'Accept': '*/*',
+                        'Accept-Language': 'en-US,en;q=0.9',
+                        'Accept-Encoding': 'gzip, deflate, br',
+                        'Connection': 'keep-alive',
+                        'Cache-Control': 'max-age=0'
+                    }
+                });
+                
+                if (!anonymousTokenRes.ok) {
+                    // 再次检查是否是速率限制错误
+                    if (anonymousTokenRes.status === 429) {
+                        console.log(`Rate limit hit on anonymous request, waiting before fallback...`);
+                        await new Promise(resolve => setTimeout(resolve, 1000)); // 等待1秒
+                        // 最终fallback - 使用缓存的token或抛出错误
+                        if (tokenCache.token && tokenCache.scope === scope) {
+                            console.log(`Using cached token as fallback`);
+                            return tokenCache.token;
+                        }
+                    }
+                    throw new Error(`Anonymous token request also failed: ${anonymousTokenRes.status}`);
+                }
+                
+                const tokenData = await anonymousTokenRes.json();
+                const token = tokenData.token;
+                
+                // 缓存token（设置比实际过期时间短一些，避免刚好过期）
+                tokenCache = {
+                    token: token,
+                    expiry: now + (tokenData.expires_in || 300) * 1000 * 0.9, // 90% of expiry time
+                    scope: scope
+                };
+                
+                return token;
+            }
+
+        const tokenData = await tokenRes.json();
+        const token = tokenData.token;
+        
+        // 缓存token（设置比实际过期时间短一些，避免刚好过期）
+        tokenCache = {
+            token: token,
+            expiry: now + (tokenData.expires_in || 300) * 1000 * 0.9, // 90% of expiry time
+            scope: scope
+        };
+        
+        return token;
+    } catch (error) {
+        console.error('Error getting Docker token:', error);
+        // 如果出现错误，尝试匿名请求
+        try {
+            const anonymousTokenRes = await fetch(tokenUrl, {
+                headers: {
+                    'User-Agent': userAgent,
+                    'Accept': '*/*',
+                    'Accept-Language': 'en-US,en;q=0.9',
+                    'Accept-Encoding': 'gzip, deflate, br',
+                    'Connection': 'keep-alive',
+                    'Cache-Control': 'max-age=0'
+                }
+            });
+            
+            if (!anonymousTokenRes.ok) {
+                throw new Error(`Anonymous token request also failed: ${anonymousTokenRes.status}`);
+            }
+            
+            const tokenData = await anonymousTokenRes.json();
+            const token = tokenData.token;
+            
+            // 缓存token（设置比实际过期时间短一些，避免刚好过期）
+            tokenCache = {
+                token: token,
+                expiry: now + (tokenData.expires_in || 300) * 1000 * 0.9, // 90% of expiry time
+                scope: scope
+            };
+            
+            return token;
+        } catch (anonError) {
+            console.error('Fallback anonymous token request also failed:', anonError);
+            throw error; // 抛出原始错误
+        }
+    }
+}
 
 /**
  * 处理HTTP请求
